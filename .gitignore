@@ -1,0 +1,24 @@
+# Runtime state / private data
+state.json
+state.json.tmp
+watcher.log
+*.log
+qq_*.jsonl
+*.jsonl
+*.bak*
+
+# Local environments and downloaded dependencies
+.venv/
+venv/
+pydeps/
+node_modules/
+__pycache__/
+*.py[cod]
+.env
+run.ps1
+
+# Editor/OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
