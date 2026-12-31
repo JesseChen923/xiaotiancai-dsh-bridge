@@ -33,6 +33,13 @@ ADB = Path(shutil.which(_ADB_ENV) or _ADB_ENV)
 DEVICE = os.environ.get("XTC_DEVICE", "127.0.0.1:5555")
 NODE = os.environ.get("DSH_NODE_EXECUTABLE", os.environ.get("NODE_EXECUTABLE", "node"))
 HELPER = HERE / "dsh_prompt.mjs"
+SESSION_A = (os.environ.get("XTC_SESSION_A") or os.environ.get("XTC_DSH_SESSION") or "").strip()
+SESSION_B = (os.environ.get("XTC_SESSION_B") or "").strip()
+PRIMARY_CONTACT = os.environ.get("XTC_CONTACT", "联系人")
+ALLOWED_CONTACTS = {
+    name.strip() for name in os.environ.get("XTC_ALLOWED_CONTACTS", PRIMARY_CONTACT).split(",")
+    if name.strip()
+}
 STATE_PATH = HERE / "state.json"
 LOG_PATH = HERE / "watcher.log"
 POLL_SECONDS = float(os.environ.get("XTC_POLL_SECONDS", "0.8"))
@@ -49,6 +56,15 @@ def now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def remember_auto_preview(state: dict, texts: list[str]) -> None:
+    """Remember our own outgoing previews so they are not mistaken for missed incoming messages."""
+    known = list(state.get("auto_outgoing_texts") or [])
+    for text in texts:
+        if text:
+            known.append(str(text))
+    state["auto_outgoing_texts"] = known[-40:]
+
+
 def log(line: str) -> None:
     text = f"[{now()}] {line}"
     try:
@@ -62,10 +78,10 @@ def log(line: str) -> None:
         pass
 
 
-def run(cmd: list[str], *, input_bytes: bytes | None = None, timeout: float = 30) -> subprocess.CompletedProcess:
+def run(cmd: list[str], *, input_bytes: bytes | None = None, timeout: float = 30, env: dict | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=timeout, check=False,
+        timeout=timeout, check=False, env=env,
     )
 
 
@@ -246,14 +262,22 @@ def save_state(state: dict) -> None:
     os.replace(tmp, STATE_PATH)
 
 
-def deliver_to_dsh(text: str) -> str | None:
+def deliver_to_dsh(text: str, session_id: str) -> str | None:
     """Send prompt to DSH and return the assistant's reply text, or None on failure."""
     env = os.environ.copy()
     env["ELECTRON_RUN_AS_NODE"] = "1"
     env.setdefault("XTC_REPLY_TIMEOUT_MS", "90000")
+    if session_id:
+        env["XTC_DSH_SESSION"] = session_id
     try:
         reply_timeout_ms = int(env.get("XTC_REPLY_TIMEOUT_MS") or 90000)
-        p = run([NODE, str(HELPER)], input_bytes=text.encode("utf-8"), timeout=max(30, reply_timeout_ms / 1000 + 25))
+        prompt_text = (
+            "【回复格式要求】请用适合小天才手表阅读的纯文本直接回答。不要使用 Markdown 标记"
+            "（例如 **、#、反引号、代码块、表格），也不要使用 LaTeX 数学公式（例如 \\( \\)、\\[ \\]、\\frac、\\sqrt）。"
+            "数学式请写成普通可读文本，例如 tanθ=对边/邻边、√3/3、30°。保持简洁，只输出回复正文。\n\n"
+            f"用户消息：{text}"
+        )
+        p = run([NODE, str(HELPER)], input_bytes=prompt_text.encode("utf-8"), timeout=max(30, reply_timeout_ms / 1000 + 25), env=env)
         if p.returncode == 0:
             out = p.stdout.decode("utf-8", "replace").strip()
             for line in reversed(out.splitlines()):
@@ -297,6 +321,242 @@ def stop_u2_and_leave_chat(d) -> None:
         pass
 
 
+GREEK_LATEX = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε",
+    "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ",
+    "tau": "τ", "upsilon": "υ", "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ",
+    "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+}
+MATH_WORDS = {
+    "cdot": "·", "times": "×", "div": "÷", "pm": "±", "mp": "∓", "le": "≤", "leq": "≤",
+    "ge": "≥", "geq": "≥", "ne": "≠", "neq": "≠", "approx": "≈", "equiv": "≡", "infty": "∞",
+    "to": "→", "rightarrow": "→", "leftarrow": "←", "Rightarrow": "⇒", "Leftarrow": "⇐",
+    "in": "∈", "notin": "∉", "subset": "⊂", "subseteq": "⊆", "cup": "∪", "cap": "∩",
+    "emptyset": "∅", "varnothing": "∅", "angle": "∠", "triangle": "△", "perp": "⊥",
+    "parallel": "∥", "therefore": "∴", "because": "∵", "cdots": "…", "ldots": "…", "dots": "…",
+    "quad": " ", "qquad": " ", "circ": "°", "degree": "°",
+    "sin": "sin", "cos": "cos", "tan": "tan", "cot": "cot", "sec": "sec", "csc": "csc",
+    "arcsin": "arcsin", "arccos": "arccos", "arctan": "arctan", "sinh": "sinh", "cosh": "cosh",
+    "tanh": "tanh", "log": "log", "ln": "ln", "lg": "lg", "exp": "exp", "lim": "lim",
+    "max": "max", "min": "min", "det": "det",
+}
+_SUPERSCRIPT = str.maketrans("0123456789+-=()n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿ")
+_SUBSCRIPT = str.maketrans("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
+
+
+def _read_tex_group(s: str, pos: int) -> tuple[str, int]:
+    """Read a balanced { ... } group at pos; returns (contents, next_pos)."""
+    if pos >= len(s) or s[pos] != "{":
+        return "", pos
+    depth = 1
+    j = pos + 1
+    while j < len(s):
+        if s[j] == "{":
+            depth += 1
+        elif s[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return s[pos + 1:j], j + 1
+        j += 1
+    return s[pos + 1:], len(s)
+
+
+def _wrap_tex_part(piece: str) -> str:
+    piece = piece.strip()
+    if not piece:
+        return piece
+    if any(ch in piece for ch in "+-−*/=<>≤≥±,，;； "):
+        return f"({piece})"
+    return piece
+
+
+def _latex_to_plain(expr: str) -> str:
+    """Convert common LaTeX fragments into readable Unicode plain text.
+
+    This is deliberately a compact formatter for chat replies, not a TeX engine.
+    Unknown commands degrade to their name without a backslash or braces.
+    """
+    out: list[str] = []
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "\\":
+            if i + 1 >= len(expr):
+                i += 1
+                continue
+            nxt = expr[i + 1]
+            if nxt == "\\":
+                out.append(" ")
+                i += 2
+                continue
+            if not nxt.isalpha():
+                if nxt in " ,;:!":
+                    out.append(" ")
+                elif nxt in "{}%$#&_":
+                    out.append(nxt)
+                else:
+                    out.append("")
+                i += 2
+                continue
+            j = i + 1
+            while j < len(expr) and expr[j].isalpha():
+                j += 1
+            name = expr[i + 1:j]
+            if name in ("frac", "dfrac", "tfrac"):
+                k = j
+                while k < len(expr) and expr[k].isspace():
+                    k += 1
+                num, k = _read_tex_group(expr, k)
+                while k < len(expr) and expr[k].isspace():
+                    k += 1
+                den, k = _read_tex_group(expr, k)
+                out.append(f"{_wrap_tex_part(_latex_to_plain(num))}/{_wrap_tex_part(_latex_to_plain(den))}")
+                i = k
+                continue
+            if name == "sqrt":
+                k = j
+                while k < len(expr) and expr[k].isspace():
+                    k += 1
+                root_prefix = ""
+                if k < len(expr) and expr[k] == "[":
+                    end = expr.find("]", k + 1)
+                    if end > k:
+                        root_prefix = _latex_to_plain(expr[k + 1:end]) + "次根号"
+                        k = end + 1
+                        while k < len(expr) and expr[k].isspace():
+                            k += 1
+                if k < len(expr) and expr[k] == "{":
+                    arg, k = _read_tex_group(expr, k)
+                elif k < len(expr):
+                    arg, k = expr[k], k + 1
+                else:
+                    arg = ""
+                out.append(root_prefix + "√" + _wrap_tex_part(_latex_to_plain(arg)))
+                i = k
+                continue
+            if name in ("text", "mathrm", "mathbf", "mathit", "operatorname", "mbox", "overline"):
+                k = j
+                while k < len(expr) and expr[k].isspace():
+                    k += 1
+                if k < len(expr) and expr[k] == "{":
+                    arg, k = _read_tex_group(expr, k)
+                    out.append(_latex_to_plain(arg))
+                    i = k
+                    continue
+            if name in ("left", "right", "big", "Big", "bigg", "Bigg", "displaystyle", "textstyle"):
+                i = j
+                continue
+            if name in ("begin", "end"):
+                k = j
+                while k < len(expr) and expr[k].isspace():
+                    k += 1
+                if k < len(expr) and expr[k] == "{":
+                    _, k = _read_tex_group(expr, k)
+                    out.append(" ")
+                    i = k
+                    continue
+            if name in GREEK_LATEX:
+                out.append(GREEK_LATEX[name])
+            elif name in MATH_WORDS:
+                out.append(MATH_WORDS[name])
+            elif name in ("limits", "nolimits"):
+                out.append("")
+            else:
+                # Unknown command: keep the word for readability, never raw backslash.
+                out.append(name)
+            i = j
+            continue
+        if ch == "^":
+            if i + 1 < len(expr) and expr[i + 1] == "{":
+                exp, k = _read_tex_group(expr, i + 1)
+                exp_plain = _latex_to_plain(exp).strip()
+                if exp_plain == "°":
+                    out.append("°")
+                elif all(c in "0123456789+-=()n" for c in exp_plain):
+                    out.append(exp_plain.translate(_SUPERSCRIPT))
+                else:
+                    out.append(f"^({exp_plain})")
+                i = k
+                continue
+            if expr.startswith("\\circ", i + 1):
+                out.append("°")
+                i += 6
+                continue
+            if i + 1 < len(expr) and expr[i + 1] in "0123456789+-=()n":
+                out.append(expr[i + 1].translate(_SUPERSCRIPT))
+                i += 2
+                continue
+            out.append("^")
+            i += 1
+            continue
+        if ch == "_":
+            if i + 1 < len(expr) and expr[i + 1] == "{":
+                sub, k = _read_tex_group(expr, i + 1)
+                sub_plain = _latex_to_plain(sub).strip()
+                if all(c in "0123456789+-=()" for c in sub_plain):
+                    out.append(sub_plain.translate(_SUBSCRIPT))
+                else:
+                    out.append(f"({sub_plain})")
+                i = k
+                continue
+            if i + 1 < len(expr) and expr[i + 1] in "0123456789+-=()":
+                out.append(expr[i + 1].translate(_SUBSCRIPT))
+                i += 2
+                continue
+            out.append("_")
+            i += 1
+            continue
+        if ch in "{}":
+            i += 1
+            continue
+        if ch in "&~":
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def format_reply_for_watch(text: str) -> str:
+    """Turn Markdown/LaTeX from a DSH chat reply into clean watch-friendly plain text."""
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    # Fenced code blocks: keep the content, drop fence/language markers.
+    s = re.sub(r"```[^\n]*\n?(.*?)```", lambda m: m.group(1), s, flags=re.S)
+    # Display and inline LaTeX delimiters.
+    s = re.sub(r"\\\[(.*?)\\\]", lambda m: " " + _latex_to_plain(m.group(1)) + " ", s, flags=re.S)
+    s = re.sub(r"\\\((.*?)\\\)", lambda m: _latex_to_plain(m.group(1)), s, flags=re.S)
+    s = re.sub(r"\$\$(.*?)\$\$", lambda m: " " + _latex_to_plain(m.group(1)) + " ", s, flags=re.S)
+    # Some replies wrap the entire math in escaped delimiters split by blanks.
+    s = s.replace("\\[", " ").replace("\\]", " ").replace("\\(", " ").replace("\\)", " ")
+    # Links/images -> readable plain text.
+    s = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", lambda m: m.group(1) or m.group(2), s)
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", lambda m: m.group(1) if m.group(1) == m.group(2) else f"{m.group(1)}（{m.group(2)}）", s)
+    lines: list[str] = []
+    for line in s.split("\n"):
+        row = line.strip()
+        if re.fullmatch(r"[-*_]{3,}", row):
+            continue
+        row = re.sub(r"^#{1,6}\s*", "", row)
+        row = re.sub(r"^>\s?", "", row)
+        row = re.sub(r"^[-*+]\s+", "• ", row)
+        lines.append(row)
+    s = "\n".join(lines)
+    # Inline code / bold / italic markers.
+    s = s.replace("`", "")
+    s = re.sub(r"\*\*(.*?)\*\*", r"\1", s, flags=re.S)
+    s = re.sub(r"__(.*?)__", r"\1", s, flags=re.S)
+    s = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", s)
+    s = re.sub(r"<br\s*/?>", " ", s, flags=re.I)
+    s = re.sub(r"</?[A-Za-z][^>]*>", " ", s)
+    # Remaining TeX-ish backslash commands outside recognized delimiters.
+    s = re.sub(r"\\[A-Za-z]+", lambda m: _latex_to_plain(m.group(0)), s)
+    s = s.replace("\\", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def split_reply(text: str, limit: int = MAX_REPLY_CHARS) -> list[str]:
     """Normalize whitespace and split a reply into <=limit-character chat messages.
 
@@ -329,6 +589,10 @@ def split_reply(text: str, limit: int = MAX_REPLY_CHARS) -> list[str]:
 
 def send_reply_to_xiaotiancai(contact: str, bounds: list[int] | None, reply: str) -> bool:
     """Open the contact's chat, send the reply in <=100-character messages, then go back."""
+    original_reply = reply
+    reply = format_reply_for_watch(reply)
+    if reply != original_reply:
+        log(f"已将回复整理为小天才可读的纯文本：{len(original_reply)} 字 → {len(reply)} 字")
     chunks = split_reply(reply, MAX_REPLY_CHARS)
     if not chunks:
         log("DSH 回复为空，不发送")
@@ -377,7 +641,7 @@ def send_reply_to_xiaotiancai(contact: str, bounds: list[int] | None, reply: str
             log(f"发送第 {idx}/{len(chunks)} 段（{len(chunk)} 字）")
             # Replace any leftover draft/placeholder with this chunk's text.
             try:
-                dd.send_keys(chunk)
+                field_selector.set_text(chunk)
             except Exception as e:
                 log(f"输入文字异常: {e}")
             time.sleep(0.6)
@@ -385,8 +649,7 @@ def send_reply_to_xiaotiancai(contact: str, bounds: list[int] | None, reply: str
             if actual.strip() != chunk:
                 log(f"输入校验不一致，实际={actual!r}")
                 try:
-                    field_selector.clear_text()
-                    dd.send_keys(chunk)
+                    field_selector.set_text(chunk)
                     time.sleep(0.5)
                     actual = field_selector.get_text() or ""
                 except Exception as e:
@@ -410,9 +673,11 @@ def send_reply_to_xiaotiancai(contact: str, bounds: list[int] | None, reply: str
             hierarchy = dd.dump_hierarchy() or ""
             cleared = "发送文字" in after or after.strip() == ""
             marker = chunk[:min(20, len(chunk))]
-            if not cleared or marker not in hierarchy:
+            if not cleared:
                 log(f"第 {idx} 段发送后校验失败：输入框={after!r}")
                 break
+            if marker not in hierarchy:
+                log(f"第 {idx} 段已发送，输入框已清空；界面文本未逐字匹配校验片段，按已发送继续")
             sent_count += 1
             log(f"第 {idx}/{len(chunks)} 段发送成功")
             time.sleep(0.45)
@@ -440,29 +705,96 @@ def forward_list_changes(state: dict, rows: dict[str, dict]) -> bool:
             or old.get("time") != cur.get("time")
             or old.get("unread") != cur.get("unread")
         )
-        if name in SERVICE_CHATS or not (cur.get("unread") and changed):
+        if name not in ALLOWED_CONTACTS or name in SERVICE_CHATS or not changed:
             continue
-        text = (
+        text = cur.get("preview") or "（无文本预览）"
+        unread_new = bool(cur.get("unread"))
+        missed = False
+        if not unread_new:
+            # Opening a chat to send a reply can mark a newly arrived message as
+            # read before the next list poll. Recover it from the changed preview
+            # unless the preview is one of our own sends or a recall/delete hint.
+            preview_text = text.strip()
+            hint_texts = {"你撤回了一条消息", "你撤回了一条消息 重新编辑", "此处1条消息已被删除"}
+            known = list(state.get("auto_outgoing_texts") or [])
+            own_preview = preview_text in hint_texts or any(
+                preview_text == known_text or (len(preview_text) >= 4 and str(known_text).startswith(preview_text))
+                for known_text in known
+            )
+            if not preview_text or own_preview:
+                continue
+            missed = True
+            log(f"列表未读标记已消失但预览变化，补收疑似被自动打开聊天时标记已读的消息 {name}: {text!r}")
+        else:
+            log(f"列表检测到新消息 {name}: {cur.get('preview')!r}")
+
+        command = text.strip()
+        if command in ("会话A", "会话B"):
+            new_route = "a" if command == "会话A" else "b"
+            target_session = SESSION_A if new_route == "a" else SESSION_B
+            if not target_session:
+                env_name = "XTC_SESSION_A (or XTC_DSH_SESSION)" if new_route == "a" else "XTC_SESSION_B"
+                state["route_switch_error"] = {"command": command, "error": f"{env_name} not configured", "at": now()}
+                save_state(state)
+                log(f"切换失败：会话{new_route.upper()} 未配置 DSH session，请设置 {env_name}")
+                continue
+            state.pop("route_switch_error", None)
+            state["route_mode"] = new_route
+            state["route_changed_at"] = now()
+            history = list(state.get("route_history") or []) if isinstance(state.get("route_history"), list) else []
+            history.append({"command": command, "route": new_route, "at": now()})
+            state["route_history"] = history[-20:]
+            save_state(state)
+            log(f"收到单条切换指令 {command!r}：后续小天才消息改发到 DSH 会话 {new_route.upper()}；本指令不转发")
+            ack = f"已切换至会话{new_route.upper()}"
+            remember_auto_preview(state, [ack])
+            if send_reply_to_xiaotiancai(name, cur.get("bounds"), ack):
+                state["last_outgoing"] = {"name": name, "text": ack, "parts": 1, "at": now()}
+                log(f"已发送切换确认：{ack!r}")
+            else:
+                state["last_route_ack_error"] = {"command": command, "text": ack, "at": now()}
+                log(f"切换已生效，但发送切换确认失败：{ack!r}")
+            save_state(state)
+            continue
+
+        route_mode = "b" if state.get("route_mode") == "b" else "a"
+        session_id = SESSION_A if route_mode == "a" else SESSION_B
+        if not session_id:
+            env_name = "XTC_SESSION_A (or XTC_DSH_SESSION)" if route_mode == "a" else "XTC_SESSION_B"
+            log(f"发送失败：路由 {route_mode.upper()} 未配置 DSH 会话，请设置 {env_name}")
+            return False
+        prompt = (
             "【小天才来信】\n"
             f"发信人：{name}\n"
             f"时间：{cur.get('time') or '未知'}\n"
             f"内容：{cur.get('preview') or '（无文本预览）'}\n\n"
             "请直接回复来信人。只输出要发送的回复正文，不要加引号、前缀、解释或署名。"
         )
-        log(f"列表检测到新消息 {name}: {cur.get('preview')!r}")
-        reply = deliver_to_dsh(text)
+        reply = deliver_to_dsh(prompt, session_id)
         if reply is None:
             return False
-        state["last_forwarded"] = {"name": name, "time": cur.get("time"), "text": cur.get("preview"), "at": now()}
-        log("已投递到 DSH")
+        raw_reply = reply
+        reply = format_reply_for_watch(reply)
+        if not reply:
+            log("DSH 回复整理为纯文本后为空，不发送")
+            return False
+        if reply != raw_reply:
+            log(f"已将 DSH 回复转换为小天才纯文本格式：{len(raw_reply)} 字 → {len(reply)} 字")
+        reply_chunks = split_reply(reply, MAX_REPLY_CHARS)
+        remember_auto_preview(state, reply_chunks or [reply])
+        state["last_forwarded"] = {
+            "name": name, "time": cur.get("time"), "text": cur.get("preview"),
+            "route": route_mode, "session": session_id, "at": now(),
+        }
+        log(f"已投递到 DSH 会话 {route_mode.upper()}")
         log(f"DSH 回复: {reply!r}")
-        state["last_dsh_reply"] = {"name": name, "reply": reply, "at": now()}
+        state["last_dsh_reply"] = {"name": name, "reply": reply, "route": route_mode, "at": now()}
         save_state(state)
         if send_reply_to_xiaotiancai(name, cur.get("bounds"), reply):
             state["last_outgoing"] = {
                 "name": name,
                 "text": reply,
-                "parts": len(split_reply(reply, MAX_REPLY_CHARS)),
+                "parts": len(reply_chunks),
                 "at": now(),
             }
             state["mode"] = "list"
@@ -524,6 +856,9 @@ def main() -> int:
         log("找不到 adb.exe")
         return 2
     state = load_state()
+    if state.get("route_mode") not in ("a", "b"):
+        state["route_mode"] = "a"
+    log("当前消息路由：DSH 会话 " + state["route_mode"].upper())
     last_mode: str | None = None
     fail_count = 0
     offscreen_logged = False
